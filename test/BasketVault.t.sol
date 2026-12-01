@@ -437,7 +437,57 @@ contract BasketVaultTest is Test {
         vault.setMaxPriceAge(1 days);
         vm.expectRevert(unauthorized);
         vault.setUsdcDepositsPaused(true);
+        vm.expectRevert(unauthorized);
+        vault.setMaxIdleUsdc(1);
         vm.stopPrank();
+    }
+
+    // -------------------------------------------------------------- deposit cap
+
+    function test_DepositCapBoundsTheOraclePathButNotInKind() public {
+        vm.prank(owner);
+        vault.setMaxIdleUsdc(500e6); // $500 of idle USDC max
+
+        vm.prank(alice);
+        vault.deposit(400e6, 0); // under the cap: fine
+
+        // A second deposit would push idle USDC to 900 > 500.
+        vm.prank(bob);
+        vm.expectRevert(abi.encodeWithSelector(BasketVault.DepositCapExceeded.selector, 900e6, 500e6));
+        vault.deposit(500e6, 0);
+
+        // Exactly to the cap is allowed.
+        vm.prank(bob);
+        vault.deposit(100e6, 0);
+        assertEq(usdc.balanceOf(address(vault)), 500e6);
+
+        // The oracle-free in-kind path is NOT capped: bob can still add inventory.
+        _giveStocks(bob, 10e6, 20e6);
+        (uint256 usdcNeeded, uint256[] memory needed) = vault.previewDepositInKind(1_000e18);
+        vm.prank(bob);
+        vault.depositInKind(1_000e18, needed, usdcNeeded);
+        assertEq(vault.balanceOf(bob), 1_100e18);
+    }
+
+    function test_DepositCapZeroMeansUncapped() public {
+        // Default is 0 = uncapped: a large deposit goes through untouched.
+        vm.prank(alice);
+        vault.deposit(9_000e6, 0);
+        assertEq(usdc.balanceOf(address(vault)), 9_000e6);
+
+        // Setting a cap below the current idle balance locks the USDC path
+        // entirely (projected idle 9_900e6 > 1_000e6) until it is lifted.
+        vm.prank(owner);
+        vault.setMaxIdleUsdc(1_000e6);
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(BasketVault.DepositCapExceeded.selector, 9_900e6, 1_000e6));
+        vault.deposit(900e6, 0);
+
+        // Owner lifts the cap above the current idle balance: deposits flow again.
+        vm.prank(owner);
+        vault.setMaxIdleUsdc(10_000e6);
+        vm.prank(alice);
+        vault.deposit(900e6, 0);
     }
 
     // --------------------------------------------- stale-oracle arbitrage (finding #2)

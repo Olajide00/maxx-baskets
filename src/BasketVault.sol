@@ -10,6 +10,7 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 
 import {IPriceOracle} from "./oracle/IPriceOracle.sol";
+import {IFlashBasketReceiver} from "./flash/IFlashBasketReceiver.sol";
 
 /// @title BasketVault
 /// @notice One programmable stock basket on Base (MaxxBaskets, M2 skeleton, hardened).
@@ -69,6 +70,22 @@ contract BasketVault is ERC20, Ownable, ReentrancyGuard {
     uint256 public maxPriceAge;
     /// @notice Owner kill-switch for the oracle-priced USDC path. In-kind paths stay open.
     bool public usdcDepositsPaused;
+    /// @notice Cap on idle USDC held by the vault (6 decimals). 0 = uncapped. Bounds the
+    ///         blast radius of the oracle-priced path (fee/staleness are percentage
+    ///         controls; the cap is the absolute one) and of a future rebalance bug.
+    uint256 public maxIdleUsdc;
+    /// @notice Max flash-mint size as a fraction of supply (bps). Default 25%.
+    uint256 public flashCapBps = 2_500;
+    /// @notice Fee charged on flash-minted shares (bps). The fee shares are
+    ///         minted on top and burned together with the principal, so the
+    ///         flash borrower must buy them back — value accrues to holders.
+    ///         Default 0 (composability first on testnet).
+    uint256 public flashFeeBps;
+    /// @dev True only while a flash mint is outstanding. Supply is temporarily
+    ///      inflated then, so every supply-derived view (NAV per share, previews)
+    ///      would report a false price: they revert instead (fail closed), which
+    ///      closes read-only reentrancy against integrators that price the share.
+    bool private _flashActive;
 
     /// @dev Per-token divisor: raw units * price8 / divisor = USD with 6 decimals,
     ///      i.e. 10 ** (tokenDecimals + 2). For 6-decimal tokens this is 1e8, as before.
@@ -78,12 +95,16 @@ contract BasketVault is ERC20, Ownable, ReentrancyGuard {
     /// @dev Bridges the 6-decimal USD world to 18-decimal shares: $1 = 1e18 shares.
     uint256 private constant SHARE_SCALE = 1e12;
     uint256 public constant MAX_DEPOSIT_FEE_BPS = 500;
+    uint256 public constant MAX_FLASH_CAP_BPS = 10_000;
+    uint256 public constant MAX_FLASH_FEE_BPS = 100;
     /// @notice Redemptions may never leave a non-zero supply below this (1e-6 of a share).
     ///         Stops the "redeem down to 1 wei of shares, donate, then round the next
     ///         depositor to zero" inflation attack. Full exit (supply -> 0) is still allowed.
     uint256 public constant MIN_SUPPLY = 1e12;
     uint256 private constant MAX_TOKENS = 32;
     uint8 private constant MAX_TOKEN_DECIMALS = 30;
+    /// @dev ERC-3156-style callback success marker for `flashMintShares`.
+    bytes32 public constant FLASH_CALLBACK_SUCCESS = keccak256("BasketVault.onFlashMintShares");
 
     event Deposited(address indexed account, uint256 usdcIn, uint256 sharesMinted);
     event DepositedInKind(address indexed account, uint256 sharesMinted, uint256 usdcIn, uint256[] tokenAmounts);
@@ -92,6 +113,11 @@ contract BasketVault is ERC20, Ownable, ReentrancyGuard {
     event DepositFeeUpdated(uint256 feeBps);
     event MaxPriceAgeUpdated(uint256 maxAgeSeconds);
     event UsdcDepositsPausedUpdated(bool paused);
+    event MaxIdleUsdcUpdated(uint256 capUsd6);
+    event AssetApproved(address indexed token, address indexed spender, uint256 amount);
+    event FlashCapUpdated(uint256 capBps);
+    event FlashFeeUpdated(uint256 feeBps);
+    event FlashMinted(address indexed initiator, address indexed receiver, uint256 shares, uint256 fee);
 
     error ZeroAmount();
     error ZeroShares();
@@ -113,7 +139,14 @@ contract BasketVault is ERC20, Ownable, ReentrancyGuard {
     error UsdcDepositsPaused();
     error FeeTooHigh();
     error BadSkipMask();
+    error DepositCapExceeded(uint256 projectedIdle, uint256 cap);
+    error InvalidFlashReceiver();
+    error FlashCapExceeded(uint256 requested, uint256 cap);
+    error BadFlashCallback();
+    error FlashFeeTooHigh();
+    error FlashCapTooBig();
     error BelowMinSupply(uint256 remainingSupply);
+    error FlashInProgress();
 
     constructor(
         string memory name_,
@@ -181,6 +214,7 @@ contract BasketVault is ERC20, Ownable, ReentrancyGuard {
     /// @notice NAV per whole share, 6 decimals ($1.000000 = 1_000_000). Anchors
     ///         at $1 while the vault is empty.
     function navPerShareUsd6() external view returns (uint256) {
+        _requireNoFlash();
         uint256 supply = totalSupply();
         return supply == 0 ? 1e6 : totalNavUsd6().mulDiv(1e18, supply);
     }
@@ -188,6 +222,7 @@ contract BasketVault is ERC20, Ownable, ReentrancyGuard {
     /// @notice Simulate a USDC deposit: shares minted after the entry fee. Does not apply
     ///         the staleness check (the real call does).
     function previewDeposit(uint256 usdcIn) external view returns (uint256) {
+        _requireNoFlash();
         return _sharesForValue(_netOfFee(usdcIn), false);
     }
 
@@ -198,6 +233,7 @@ contract BasketVault is ERC20, Ownable, ReentrancyGuard {
         view
         returns (uint256 usdcIn, uint256[] memory amounts)
     {
+        _requireNoFlash();
         return _inKindAmounts(shares);
     }
 
@@ -208,6 +244,7 @@ contract BasketVault is ERC20, Ownable, ReentrancyGuard {
         view
         returns (uint256 usdcOut, uint256[] memory amounts)
     {
+        _requireNoFlash();
         return _payoutForShares(shares);
     }
 
@@ -244,11 +281,51 @@ contract BasketVault is ERC20, Ownable, ReentrancyGuard {
         emit MaxPriceAgeUpdated(maxAgeSeconds);
     }
 
+    /// @notice Cap idle USDC (6 decimals) to bound the oracle-priced path's blast
+    ///         radius. 0 = uncapped. In-kind deposit/redemption are never capped.
+    function setMaxIdleUsdc(uint256 capUsd6) external onlyOwner {
+        maxIdleUsdc = capUsd6;
+        emit MaxIdleUsdcUpdated(capUsd6);
+    }
+
     /// @notice Pause / unpause the oracle-priced USDC deposit path (e.g. around market
     ///         open/close or earnings). In-kind deposit and every redemption stay open.
     function setUsdcDepositsPaused(bool paused) external onlyOwner {
         usdcDepositsPaused = paused;
         emit UsdcDepositsPausedUpdated(paused);
+    }
+
+    /// @notice Owner allowance lever for the vault's own assets. The rebalancer
+    ///         needs this to pull inventory for policy trades; any future
+    ///         module (zapper gets its approvals from users directly) can be
+    ///         wired the same way. The owner remains fully accountable: this
+    ///         lever can also be used to move assets out, like every other
+    ///         owner function on a non-upgradeable vault.
+    function approveAsset(address token, address spender, uint256 amount) external onlyOwner {
+        IERC20(token).forceApprove(spender, amount);
+        emit AssetApproved(token, spender, amount);
+    }
+
+    /// @notice Max shares that may be flash-minted right now (supply x cap).
+    function maxFlashShares() public view returns (uint256) {
+        return totalSupply().mulDiv(flashCapBps, BPS_DENOM);
+    }
+
+    /// @notice Fee (in shares) charged on a flash mint of `shares`.
+    function flashFee(uint256 shares) external view returns (uint256) {
+        return shares.mulDiv(flashFeeBps, BPS_DENOM);
+    }
+
+    function setFlashCapBps(uint256 capBps) external onlyOwner {
+        if (capBps > MAX_FLASH_CAP_BPS) revert FlashCapTooBig();
+        flashCapBps = capBps;
+        emit FlashCapUpdated(capBps);
+    }
+
+    function setFlashFeeBps(uint256 feeBps) external onlyOwner {
+        if (feeBps > MAX_FLASH_FEE_BPS) revert FlashFeeTooHigh();
+        flashFeeBps = feeBps;
+        emit FlashFeeUpdated(feeBps);
     }
 
     // ------------------------------------------------------------------ users
@@ -259,6 +336,10 @@ contract BasketVault is ERC20, Ownable, ReentrancyGuard {
     function deposit(uint256 usdcIn, uint256 minSharesOut) external nonReentrant returns (uint256 shares) {
         if (usdcIn == 0) revert ZeroAmount();
         if (usdcDepositsPaused) revert UsdcDepositsPaused();
+        if (maxIdleUsdc != 0) {
+            uint256 projectedIdle = usdc.balanceOf(address(this)) + usdcIn;
+            if (projectedIdle > maxIdleUsdc) revert DepositCapExceeded(projectedIdle, maxIdleUsdc);
+        }
 
         // NAV is read BEFORE the transfer, so the deposit is excluded from it.
         shares = _sharesForValue(_netOfFee(usdcIn), true);
@@ -320,7 +401,42 @@ contract BasketVault is ERC20, Ownable, ReentrancyGuard {
         return _redeem(shares, skipMask);
     }
 
+    /// @notice Flash-mint `shares` (plus the fee, if any), hand them to
+    ///         `receiver` for one callback, then burn them back.
+    ///         ERC-3156-style: the receiver must return the magic
+    ///         `FLASH_CALLBACK_SUCCESS` value AND still hold every share when
+    ///         the callback returns — anything it does with the shares must be
+    ///         unwound atomically. Vault entry/exit paths are reentrancy-guarded,
+    ///         so a callback cannot mint or redeem through them.
+    /// @param receiver  Contract implementing `IFlashBasketReceiver`.
+    /// @param shares    Principal to mint (fee is added on top).
+    /// @param data      Opaque payload forwarded to the callback.
+    function flashMintShares(address receiver, uint256 shares, bytes calldata data) external nonReentrant {
+        if (receiver == address(0)) revert InvalidFlashReceiver();
+        if (shares == 0) revert ZeroAmount();
+        uint256 fee = shares.mulDiv(flashFeeBps, BPS_DENOM);
+        if (shares > maxFlashShares()) revert FlashCapExceeded(shares, maxFlashShares());
+
+        // Principal only. The receiver must return shares + fee: the fee
+        // shares have to come from the market or the receiver's own balance,
+        // which is exactly how an ERC-3156 fee works.
+        _mint(receiver, shares);
+        _flashActive = true;
+        bytes32 response = IFlashBasketReceiver(receiver).onFlashMintShares(msg.sender, shares, data);
+        if (response != FLASH_CALLBACK_SUCCESS) revert BadFlashCallback();
+        // Reverts with the standard ERC20 insufficient-balance error if the
+        // receiver did not reacquire the principal plus the fee.
+        _burn(receiver, shares + fee);
+        _flashActive = false;
+
+        emit FlashMinted(msg.sender, receiver, shares, fee);
+    }
+
     // -------------------------------------------------------------- internals
+
+    function _requireNoFlash() internal view {
+        if (_flashActive) revert FlashInProgress();
+    }
 
     function _redeem(uint256 shares, uint256 skipMask)
         internal
