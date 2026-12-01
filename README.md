@@ -46,15 +46,29 @@ forge build
 forge test -vv
 ```
 
-Expected result: 51 tests pass (40 vault tests including 3 fuzz tests, 8 oracle tests, 3 minimum-supply regression tests).
+Expected result: 53 tests pass (40 vault tests including 3 fuzz tests, 8 oracle tests, 3 minimum-supply regression tests, 2 deploy-script tests).
+
+## Deploy a demo yourself (Base Sepolia)
+
+The repo includes a one-command demo deployment: a 7-stock "Mag 7" basket with mock stock tokens, a mock price oracle, and a `FaucetUSDC` token that anyone can mint from (`faucet()` gives 10,000 mUSDC). It is not deployed live; the script is tested end to end in `test/Deploy.t.sol`.
+
+```bash
+cast wallet new ~/.foundry/keystores demo        # creates an encrypted keystore, then fund it with Base Sepolia ETH
+forge script script/Deploy.s.sol \
+  --rpc-url https://sepolia.base.org \
+  --account demo --broadcast
+```
+
+Then call `faucet()` on the printed FaucetUSDC address, `approve` the vault, and use `deposit` / `redeem`. To see the same flow without any network, run `forge test --match-contract DeployTest -vv`.
 
 ## Layout
 
 ```
 src/BasketVault.sol            vault + share token
 src/oracle/                    IPriceOracle, ChainlinkPriceOracle, StockPriceOracle (mock)
-src/mock/                      MockToken, MockBlocklistToken, MockAggregator (tests)
-test/                          BasketVault.t.sol, PriceOracles.t.sol, MinSupply.t.sol
+src/mock/                      MockToken, FaucetUSDC, MockBlocklistToken, MockAggregator
+script/Deploy.s.sol            demo deployment (7-stock basket + faucet USDC)
+test/                          BasketVault.t.sol, PriceOracles.t.sol, MinSupply.t.sol, Deploy.t.sol
 PATCH_NOTES.md                 reasoning behind each hardening change
 ```
 
